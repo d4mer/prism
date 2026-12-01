@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { recordHotDelete, recordHotWrite } from "../agent/hot-memory.js";
-import { contentVersion, normalizeScope, replaceSection, type ChangesReport, type ConceptTemplate, type OpenItemsReport, type ReviewReport, type LintReport, type RelatedHit, type SearchHit } from "../okf/index.js";
+import { contentVersion, findPlainObjectKeys, normalizeScope, replaceSection, type ChangesReport, type ConceptTemplate, type OpenItemsReport, type ReviewReport, type LintReport, type RelatedHit, type SearchHit } from "../okf/index.js";
 import { BELIEF_SOURCES } from "../okf/temporal.js";
 import { ITEM_STATUSES, RESOLVED_STATUSES } from "../okf/fields.js";
 import { formatTree } from "./format-tree.js";
@@ -218,14 +218,20 @@ const conceptPatchInput = z.object({
   frontmatter: z
     .record(z.unknown())
     .optional()
-    .describe("Frontmatter keys to merge; set a key to null to remove it"),
+    .refine(
+      (v) => v === undefined || findPlainObjectKeys(v).length === 0,
+      "Frontmatter values must be scalars or arrays of scalars, never plain objects (e.g. pass 'Description text', not { __type: 'string', __value: ... }). Set a key to null to remove it."
+    )
+    .describe(
+      "Frontmatter keys to merge; set a key to null to remove it. Values must be strings, arrays of strings (for tags), or numbers — never objects. Producer-defined keys are allowed with the same value restrictions."
+    ),
   replace_section: z
     .object({
       heading: z
         .string()
         .min(1)
         .describe(
-          "Top-level heading name, e.g. 'Schema'. Must be non-empty — to replace the whole body use replace_body instead."
+          "Heading name (any level, # through ######), e.g. 'Schema'. Must be non-empty — to replace the whole body use replace_body instead."
         ),
       content: z.string().describe("New content for that section"),
     })
@@ -247,7 +253,7 @@ export const conceptPatchTool: ToolDefinition<ConceptPatchInput, ConceptPatchOut
   name: "concept_patch",
   title: "Patch concept",
   description:
-    "Targeted update of an existing concept: merge frontmatter keys (null deletes a key) and/or replace one top-level '# Section' body section. Prefer this over concept_write for small edits — a frontmatter-only patch leaves the body byte-identical. For adding a cross-reference to another concept, prefer link_add. Temporal/provenance fields (asserted, source, confidence, supersedes, superseded_by) are validated the same way as concept_write. To retire a belief and replace it with a new version, prefer concept_supersede over hand-setting supersedes/superseded_by here.",
+    "Targeted update of an existing concept: merge frontmatter keys (null deletes a key) and/or replace one heading body section (any level, # through ######). Prefer this over concept_write for small edits — a frontmatter-only patch leaves the body byte-identical. For adding a cross-reference to another concept, prefer link_add. Temporal/provenance fields (asserted, source, confidence, supersedes, superseded_by) are validated the same way as concept_write. To retire a belief and replace it with a new version, prefer concept_supersede over hand-setting supersedes/superseded_by here.",
   inputSchema: conceptPatchInput,
   mutates: true,
   requiresDeliberation: false,

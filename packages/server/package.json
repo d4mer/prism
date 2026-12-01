@@ -4,7 +4,8 @@
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
-    "prism": "./bin/prism"
+    "prism": "./bin/prism",
+    "prism-profiles": "./dist/profiles-cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -13,7 +14,8 @@
     "mcp:stdio": "tsx src/mcp/stdio.ts",
     "test": "pnpm run typecheck:test && vitest run --passWithNoTests",
     "typecheck:test": "tsc -p tsconfig.test.json",
-    "openapi:generate": "tsx scripts/generate-openapi.mts"
+    "openapi:generate": "tsx scripts/generate-openapi.mts",
+    "profiles": "tsx src/profiles-cli.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

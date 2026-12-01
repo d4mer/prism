@@ -15,6 +15,10 @@ services:
     environment:
       BUNDLE_ROOT: /bundle
       AUTH_TOKEN: ${AUTH_TOKEN:-}
+      # Profiles (several isolated memories, one API key each): mount a volume
+      # at /profiles and uncomment. See "Profiles" in the README.
+      #PROFILES_ROOT: /profiles
+      #ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       # Periodic LLM graph maintenance (repair orphans/broken links, merge
       # duplicates). Signal-gated: a healthy graph costs no tokens. Set
       # DREAM_INTERVAL= (empty) in .env to turn it off.

@@ -7,8 +7,10 @@
 **/dist
 **/*.tsbuildinfo
 .pnpm-store
+.bundle
 .git
 .github
+coverage
 
 # Runtime data and test material never belongs in an image.
 sample-bundle

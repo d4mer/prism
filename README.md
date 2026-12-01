@@ -11,9 +11,10 @@ Bundles follow the [Open Knowledge Format (OKF) v0.1 spec](https://github.com/Go
 - **MCP server** — two tiers of tools over stdio or streamable HTTP, no LLM required to start the server or use the first tier:
   - **Granular (zero LLM, ever):** `concept_search` / `concept_read` / `concept_list` / `graph_lint` / `concept_related` / `concept_write` / `concept_patch` / `concept_delete` / `link_add` / `concept_supersede` / `concept_as_of` / `concept_capture` / `changes_since` / `open_items` / `concept_template` / `review_queue`. A capable calling agent files knowledge itself, one round trip per action — no server-side model involved at any point.
   - **Coarse (needs a provider) — fallback:** `memory_query` / `memory_add` / `memory_update` / `memory_maintain`, plus the deterministic `memory_status` and `memory_job`. For weaker clients that cannot drive tools: each call drives an internal LLM agent (with the OKF spec in its system prompt) that ends up calling the same granular tools above. They can take 10 to 60 seconds, so past a short budget (`PRISM_MCP_SYNC_WAIT_MS`, default 20s) a call returns `Accepted ... job <id>` immediately and the work continues server-side; `memory_job` returns the result. An identical call while one is running joins it instead of filing twice. Agents that can drive tools should use the granular tools (`concept_search` / `concept_patch` / `concept_write` / `link_add`) as the primary path: instant, no LLM. The server's own LLM then runs on a schedule (`DREAM_INTERVAL`, default 6h in docker-compose) to wire orphans, fix broken links and merge duplicates.
-- **Web UI** — browse the bundle (tree, concept viewer, update log, conformance badge), see the memory as an Obsidian-style **force-directed graph** (drag/pan/zoom, colored by type, sized by connections, orphans ringed red, click to open), and chat with the same agent to test it. Tool calls render inline so you can watch it work.
+- **Web UI** — browse the bundle (tree, concept viewer with Mermaid diagrams, update log, conformance badge), see the memory as an Obsidian-style **force-directed graph** (drag/pan/zoom, colored by type, sized by connections, orphans ringed red, click to open), and chat with the same agent to test it. Tool calls render inline so you can watch it work.
 - **Query-path replay** — every agent run (query/mutation/chat) records its traversal (searches → reads → writes) as a compact notation, persisted under `<bundle>/.traces/`. The graph view lists recent runs; selecting one replays the path as numbered directed hops over the graph — visited concepts ringed, search hits dotted, everything else faded.
 - **CLI** — `pnpm agent:query "..."` / `pnpm agent:mutate "..."` smoke entries.
+- **Profiles** — optionally host several isolated memories on one server, each selected by its own API key. See [Profiles](#profiles-several-isolated-memories-on-one-server).
 
 **Design rule: conformance is enforced in code, not prompts.** The deterministic bundle layer validates frontmatter (`type` required), regenerates `index.md` files, appends `log.md` entries (newest-first, spec §7), and sandboxes all paths to the bundle root. The LLM decides *what* to change; the code guarantees the result is a conformant bundle.
 
@@ -220,6 +221,76 @@ GET    /api/v1/review                       # review_queue      (also: scope, in
 ```
 
 The spec itself is at `GET /api/v1/openapi.json`; browse it interactively at `/api/v1/docs`. Adding an operation to the registry adds it to both the REST surface and the spec with no separate edit — see `packages/server/src/openapi/`. Regenerate the static file (e.g. for CI diffing) with `pnpm --filter @prism/server run openapi:generate`. The pre-existing read-only browse endpoints (`/tree`, `/search`, `/log`, `/graph`, ...) keep working unversioned at `/api/*` and are also aliased at `/api/v1/*`.
+
+### Profiles: several isolated memories on one server
+
+One server can host a separate memory per profile, for example `work`, `health` and a side project. Each profile has its own bundle on disk and its own API key, and the key is the only thing that selects a memory. A request made with the `work` key is served from the `work` bundle and cannot name, read or search any other profile. The URLs stay the same for everyone.
+
+Turn it on by pointing `PROFILES_ROOT` at a directory (it takes precedence over `BUNDLE_ROOT`):
+
+```yaml
+services:
+  prism:
+    # ...as in the quick start, plus:
+    volumes:
+      - prism-profiles:/profiles
+    environment:
+      PROFILES_ROOT: /profiles
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}   # optional, enables the /admin API
+
+volumes:
+  prism-profiles:
+```
+
+Manage profiles with the bundled CLI. It works against a running server, which picks up changes on the next request:
+
+```bash
+docker compose exec prism node server/dist/profiles-cli.js create work
+# profile: work
+# api key: usk_...        <- shown once; only a hash is stored
+
+docker compose exec prism node server/dist/profiles-cli.js list
+docker compose exec prism node server/dist/profiles-cli.js rotate work          # old key stops working
+docker compose exec prism node server/dist/profiles-cli.js remove work          # revokes the key, keeps the memory
+docker compose exec prism node server/dist/profiles-cli.js remove work --purge  # also deletes the memory
+```
+
+From a source checkout the same commands are `PROFILES_ROOT=... pnpm --filter @prism/server profiles <command>`.
+
+Give each agent its profile's key:
+
+```bash
+claude mcp add --transport http work-memory http://host:3800/mcp \
+  --header "Authorization: Bearer usk_..."
+```
+
+The web UI asks for a key and opens that profile's memory. The sidebar shows which profile you are in, with a `switch` button to enter a different key.
+
+Things worth knowing:
+
+- In profile mode every request needs a profile key. `AUTH_TOKEN` is not used.
+- With `ADMIN_TOKEN` set, `GET/POST /admin/profiles`, `POST /admin/profiles/<name>/rotate` and `DELETE /admin/profiles/<name>[?purge=true]` do what the CLI does. The admin token manages profiles but cannot open any memory, and a profile key cannot reach `/admin`.
+- Layout is `PROFILES_ROOT/<name>/` per bundle plus `PROFILES_ROOT/profiles.json` for the registry. To move an existing bundle into a profile, put it at `PROFILES_ROOT/<name>/` and run `create <name>`, which adopts the directory.
+- The query cache, hot memory, traces, git history and dreaming are all per profile. Dreams run one profile after another.
+- The stdio transport serves one bundle. Point its `BUNDLE_ROOT` at a profile's directory to use that memory locally.
+
+### Serving under a sub-path
+
+The web UI uses relative URLs throughout, so it works behind a path-prefixing reverse proxy — no configuration needed. Any proxy that strips the prefix before forwarding works:
+
+```bash
+# Tailscale
+tailscale serve --bg --set-path=/prism http://localhost:3800
+```
+
+```caddy
+# Caddy
+handle_path /prism/* {
+  reverse_proxy localhost:3800
+}
+```
+
+One rule: open the UI with a trailing slash (`https://host/prism/`, not `.../prism`) — relative URLs resolve against the last path segment, so without the slash they escape the prefix. If your proxy can redirect `/prism` → `/prism/`, do that.
 
 ### Seed memory
 

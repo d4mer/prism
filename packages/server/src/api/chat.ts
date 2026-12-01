@@ -16,11 +16,20 @@ export function chatRouter(kb: KnowledgeBase): Router {
 
   router.post("/chat", async (req, res) => {
     const { messages, model } = req.body as ChatBody;
+    // The browser stops listening when the user presses Stop, closes the tab
+    // or loses the connection. Stop the model with it (issue #42/#20).
+    const requestAbort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) requestAbort.abort();
+    });
     // Absence of a provider is reported as a clean JSON error, not an
     // unhandled rejection — the chat UI reads this via useChat's onError.
     let result: Awaited<ReturnType<typeof streamChat>>["result"];
     try {
-      ({ result } = await streamChat(kb, convertToModelMessages(messages), { model }));
+      ({ result } = await streamChat(kb, convertToModelMessages(messages), {
+        model,
+        abortSignal: requestAbort.signal,
+      }));
     } catch (err) {
       res.status(503).json({
         error: (err as Error).message,

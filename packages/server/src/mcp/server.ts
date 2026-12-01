@@ -17,6 +17,8 @@ import { jobReply, jobsFor, jobSummary, runWithBudget, type McpToolResult } from
  * client model has no signal that memory might hold an answer.
  */
 export interface McpServerOptions {
+  /** End in-flight model calls early when the caller's request closes (HTTP transport). */
+  abortSignal?: AbortSignal;
   /**
    * PRISM-59: true for a long-lived session (stdio), where it's worth
    * pushing a refreshed overview into memory_query's description after a
@@ -43,6 +45,11 @@ export async function buildMcpServer(kb: KnowledgeBase, options: McpServerOption
   });
 
   const jobs = jobsFor(kb);
+  // A call ends early when its HTTP request closes (abortSignal) or when the
+  // client sends a cancel notification for it (the signal the SDK hands each
+  // handler, which is the only one a stdio session has).
+  const cancelOn = (callSignal: AbortSignal) =>
+    options.abortSignal ? AbortSignal.any([options.abortSignal, callSignal]) : callSignal;
 
   const queryDescription = (s: string) =>
     `FALLBACK for open-ended questions that need synthesis across many concepts: an internal ` +
@@ -63,9 +70,9 @@ export async function buildMcpServer(kb: KnowledgeBase, options: McpServerOption
       description: queryDescription(seed),
       inputSchema: { question: z.string().describe("The question to answer") },
     },
-    async ({ question }) =>
+    async ({ question }, extra) =>
       runWithBudget(jobs, "memory_query", { question }, async () => {
-        const { answer, source } = await runQueryCached(kb, question);
+        const { answer, source } = await runQueryCached(kb, question, { abortSignal: cancelOn(extra.signal) });
         const marker = source === "cache" ? "\n\n(cached answer)" : source === "hot" ? "\n\n(hot memory)" : "";
         return { content: [{ type: "text" as const, text: `${answer}${marker}` }] };
       })
@@ -171,7 +178,7 @@ export async function buildMcpServer(kb: KnowledgeBase, options: McpServerOption
           .describe('Optional bundle path hint, e.g. "/apis/payments.md"'),
       },
     },
-    async ({ content, suggested_path }) =>
+    async ({ content, suggested_path }, extra) =>
       runWithBudget(jobs, "memory_add", { content, suggested_path }, async () => {
       // Wrap the payload as an explicit directive. Bare content (e.g. a plain
       // fact like "The user's name is Anirban Kar.") otherwise reads as a chat
@@ -186,7 +193,7 @@ export async function buildMcpServer(kb: KnowledgeBase, options: McpServerOption
         `must use the write tools.\n\n` +
         `KNOWLEDGE TO RECORD:\n${content}` +
         (suggested_path ? `\n\nIf it fits, place new content at ${suggested_path}.` : "");
-      const outcome = await runMutation(kb, instruction);
+      const outcome = await runMutation(kb, instruction, { abortSignal: cancelOn(extra.signal) });
       await refreshSeed();
       return mutationOutcomeResponse(outcome);
       })
@@ -202,9 +209,9 @@ export async function buildMcpServer(kb: KnowledgeBase, options: McpServerOption
         instruction: z.string().describe("What to change, in natural language"),
       },
     },
-    async ({ instruction }) =>
+    async ({ instruction }, extra) =>
       runWithBudget(jobs, "memory_update", { instruction }, async () => {
-        const outcome = await runMutation(kb, instruction);
+        const outcome = await runMutation(kb, instruction, { abortSignal: cancelOn(extra.signal) });
         await refreshSeed();
         return mutationOutcomeResponse(outcome);
       })
@@ -268,7 +275,7 @@ export async function buildMcpServer(kb: KnowledgeBase, options: McpServerOption
         "Health-check and repair the knowledge graph: an internal LLM agent wires orphaned concepts (nothing links to them) into related concepts and fixes broken links. Not normally needed: the server already does this on a schedule (DREAM_INTERVAL). No-op when the graph is already healthy. graph_lint finds the same issues with no LLM; you can repair them yourself with concept_patch / link_add.",
       inputSchema: {},
     },
-    async () =>
+    async (_args, extra) =>
       runWithBudget(jobs, "memory_maintain", {}, async (): Promise<McpToolResult> => {
       const before = await kb.lint();
       if (before.healthy) {
@@ -300,7 +307,9 @@ export async function buildMcpServer(kb: KnowledgeBase, options: McpServerOption
         `Follow the enrich / link-both-ways rules. Read concepts before editing.`;
 
       // PRISM-27: repair is maintenance; never overlap another maintenance run.
-      const locked = await withMaintenanceLock(kb.bundle, "memory_maintain (MCP)", () => runMutation(kb, instruction));
+      const locked = await withMaintenanceLock(kb.bundle, "memory_maintain (MCP)", () =>
+        runMutation(kb, instruction, { abortSignal: cancelOn(extra.signal) })
+      );
       if (!locked.ran) {
         return {
           content: [

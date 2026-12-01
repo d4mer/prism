@@ -1,33 +1,89 @@
 import path from "node:path";
-import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import express from "express";
-import cors from "cors";
-import { KnowledgeBase, parseDuration, resolveFallbackConfig, resolveModelConfig, startIndexWatcher } from "@prism/core";
-import swaggerUi from "swagger-ui-express";
-import { mcpRouter } from "./mcp/http.js";
+import {
+  KnowledgeBase,
+  parseDuration,
+  resolveFallbackConfig,
+  resolveLlmTimeout,
+  resolveMaxSteps,
+  resolveModelConfig,
+  startIndexWatcher,
+} from "@prism/core";
+import { adminRouter } from "./admin.js";
+import { buildApp } from "./app.js";
 import { getSeedMemory } from "./mcp/seed.js";
-import { browseRouter } from "./api/browse.js";
-import { chatRouter } from "./api/chat.js";
-import { registryRestRouter } from "./api/registry-rest.js";
-import { buildOpenApiDocument } from "./openapi/generate.js";
-import { bearerAuth } from "./auth.js";
 import { exposureWarning } from "./security-warning.js";
 import { startDreamer } from "./dreamer.js";
+import { profileMemoryHost, singleMemoryHost, type MemoryHost } from "./host.js";
+import { ProfileRegistry } from "./profiles.js";
 
+const gitAutocommit = process.env.GIT_AUTOCOMMIT === "true";
+// PROFILES_ROOT takes precedence: the Docker image always sets BUNDLE_ROOT.
+const profilesRoot = process.env.PROFILES_ROOT;
 const bundleRoot = process.env.BUNDLE_ROOT;
-if (!bundleRoot) {
-  console.error("BUNDLE_ROOT env var is required");
+
+if (!profilesRoot && !bundleRoot) {
+  console.error("BUNDLE_ROOT (one memory) or PROFILES_ROOT (one memory per profile) is required");
   process.exit(1);
 }
 
-const kb = new KnowledgeBase(bundleRoot, {
-  gitAutocommit: process.env.GIT_AUTOCOMMIT === "true",
-});
+/** Autocommit must be able to work before a memory serves requests (issue #21). */
+async function requireGitReady(kb: KnowledgeBase, label: string): Promise<void> {
+  const gitReady = await kb.ensureGitReady();
+  if (!gitReady.ok) {
+    throw new Error(`GIT_AUTOCOMMIT=true but autocommit cannot work for ${label}: ${gitReady.reason}`);
+  }
+}
 
-startDreamer(kb);
+let host: MemoryHost;
+let admin: ReturnType<typeof adminRouter> | undefined;
+let serving: string;
 
-const app = express();
+try {
+  if (profilesRoot) {
+    const registry = new ProfileRegistry(profilesRoot, { gitAutocommit });
+    const existing = await registry.memories();
+    if (gitAutocommit) {
+      for (const { name, kb } of existing) await requireGitReady(kb, `profile "${name}"`);
+    }
+    host = profileMemoryHost(registry);
+    serving = `${existing.length} profile(s) from ${registry.root}`;
+    console.log("[prism] auth: a profile API key is required for /mcp and /api");
+    if (process.env.AUTH_TOKEN) {
+      console.error("[prism] AUTH_TOKEN is ignored in profile mode — each profile has its own key");
+    }
+
+    const adminToken = process.env.ADMIN_TOKEN;
+    if (adminToken) {
+      admin = adminRouter(registry, adminToken, async (name) => {
+        if (!gitAutocommit) return;
+        const created = (await registry.memories()).find((m) => m.name === name);
+        if (created) await requireGitReady(created.kb, `profile "${name}"`);
+      });
+      console.log("[prism] admin: profile management enabled at /admin (ADMIN_TOKEN)");
+    } else {
+      console.log("[prism] admin: /admin disabled (set ADMIN_TOKEN, or manage profiles with the CLI)");
+    }
+  } else {
+    const kb = new KnowledgeBase(bundleRoot!, { gitAutocommit });
+    if (gitAutocommit) await requireGitReady(kb, "the bundle");
+    const authToken = process.env.AUTH_TOKEN;
+    host = singleMemoryHost(kb, authToken);
+    serving = `bundle ${bundleRoot}`;
+    console.log(
+      authToken
+        ? "[prism] auth: bearer token required for /mcp and /api"
+        : "[prism] auth: disabled (set AUTH_TOKEN to protect /mcp and /api)"
+    );
+  }
+} catch (err) {
+  console.error(`[prism] ${(err as Error).message}`);
+  process.exit(1);
+}
+
+if (gitAutocommit) console.log("[prism] git autocommit: enabled (bundle history is being recorded)");
+
+startDreamer(async () => (await host.memories()).map(({ kb, profile }) => ({ kb, label: profile })));
 
 // Validate LLM config at startup — log clearly, but don't crash. Tier 0/1
 // tools (memory_status, deterministic memory_maintain, and the registry's
@@ -57,71 +113,26 @@ try {
   );
 }
 
-// Reflect the request origin; expose Mcp-Session-Id so browser MCP clients can
-// read it back off the initialize response.
-app.use(
-  cors({
-    origin: true,
-    exposedHeaders: ["Mcp-Session-Id"],
-    allowedHeaders: [
-      "Content-Type",
-      "Accept",
-      "Authorization",
-      "Mcp-Session-Id",
-      "Mcp-Protocol-Version",
-      "Last-Event-ID",
-    ],
-    methods: ["GET", "POST", "DELETE", "OPTIONS"],
-  })
-);
-app.use(express.json({ limit: "4mb" }));
+const llmTimeout = resolveLlmTimeout();
+if (llmTimeout.warning) console.error(`[prism] ${llmTimeout.warning}`);
+console.log(`[prism] llm timeout: ${process.env.LLM_TIMEOUT && llmTimeout.ms != null ? process.env.LLM_TIMEOUT.trim() : "none"}`);
 
-// Optional bearer auth (issue #1): protects the memory (/mcp + /api) when
-// AUTH_TOKEN is set. Static web UI stays open and prompts for the token.
-const authToken = process.env.AUTH_TOKEN;
-if (authToken) {
-  app.use(["/mcp", "/api", "/api/v1"], bearerAuth(authToken));
-  console.log("[prism] auth: bearer token required for /mcp, /api and /api/v1");
-} else {
-  console.log("[prism] auth: disabled (set AUTH_TOKEN to protect /mcp, /api and /api/v1)");
-}
+const maxSteps = resolveMaxSteps();
+if (maxSteps.warning) console.error(`[prism] ${maxSteps.warning}`);
+console.log(`[prism] agent max steps: ${maxSteps.steps}`);
 
-app.use("/mcp", mcpRouter(kb));
-app.use("/api", browseRouter(kb));
-app.use("/api", chatRouter(kb));
-
-// Versioned REST API (PRISM-17): the same browse/chat endpoints plus the
-// write/link/lint operations the unversioned /api never had, and a spec
-// generated from the tool registry rather than hand-maintained. The
-// unversioned /api above keeps working unchanged — nothing here replaces it.
-app.use("/api/v1", browseRouter(kb));
-app.use("/api/v1", chatRouter(kb));
-app.use("/api/v1", registryRestRouter(kb));
-app.get("/api/v1/openapi.json", (_req, res) => {
-  res.json(buildOpenApiDocument());
-});
-app.use(
-  "/api/v1/docs",
-  swaggerUi.serve,
-  swaggerUi.setup(buildOpenApiDocument(), { customSiteTitle: "Prism API" })
-);
-
-// Serve the built web UI in production (single container), with SPA fallback.
 const webDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/dist");
-if (existsSync(webDist)) {
-  app.use(express.static(webDist));
-  app.get(/^(?!\/(api|mcp)).*/, (_req, res) => {
-    res.sendFile(path.join(webDist, "index.html"));
-  });
-}
+const app = buildApp(host, { webDist, admin });
 
 const port = Number(process.env.PORT ?? 3800);
-const host = process.env.HOST ?? "0.0.0.0";
-app.listen(port, host, () => {
-  console.log(`prism serving bundle ${bundleRoot} on :${port} (web + /api + /mcp)`);
+const bindHost = process.env.HOST ?? "0.0.0.0";
+app.listen(port, bindHost, () => {
+  console.log(`prism serving ${serving} on :${port} (web + /api + /api/v1 + /mcp)`);
   // PRISM-19: tenet 9 is "open on localhost, secured the moment it is
-  // exposed" — this is the moment something actually checks that.
-  const warning = exposureWarning(host, authToken, port);
+  // exposed" — this is the moment something actually checks that. In profile
+  // mode every request needs a key, so there is nothing to warn about.
+  const warning =
+    host.mode === "single" ? exposureWarning(bindHost, process.env.AUTH_TOKEN, port) : null;
   if (warning) console.warn(warning);
 
   // PRISM-36: keep the derived search index following out-of-band edits
@@ -129,14 +140,21 @@ app.listen(port, host, () => {
   // polling. INDEX_WATCH=false forces polling; INDEX_POLL_INTERVAL (e.g. 60s)
   // tunes it. A no-op until an index exists (search scans files until then).
   const pollIntervalMs = parseDuration(process.env.INDEX_POLL_INTERVAL) ?? undefined;
-  // PRISM-59: heal folder husks once at startup (writes only prune their own
-  // folder chain now), build the index if the bundle is big enough to need
-  // one, then warm the MCP overview so the first tool call doesn't pay for it.
-  kb.tidy()
-    .then((removed) => removed.length > 0 && console.log(`[prism] removed ${removed.length} empty folder(s): ${removed.join(", ")}`))
-    .catch((err) => console.error(`[prism] startup tidy failed: ${(err as Error).message}`))
-    .then(() => startIndexWatcher(kb, { watch: process.env.INDEX_WATCH !== "false", pollIntervalMs }))
-    .catch((err) => console.error(`[prism] search index watcher failed to start: ${(err as Error).message}`))
-    .then(() => getSeedMemory(kb))
-    .catch((err) => console.error(`[prism] seed warm-up failed: ${(err as Error).message}`));
+  void startIndexMaintenance(pollIntervalMs);
 });
+
+/** PRISM-59: heal folder husks once at startup (writes only prune their own
+ * folder chain now), build/refresh the search index, then warm the MCP
+ * overview so the first tool call doesn't pay for it. Per hosted memory. */
+async function startIndexMaintenance(pollIntervalMs: number | undefined): Promise<void> {
+  for (const { kb, profile } of await host.memories()) {
+    const tag = profile ? ` [${profile}]` : "";
+    kb.tidy()
+      .then((removed) => removed.length > 0 && console.log(`[prism] removed ${removed.length} empty folder(s): ${removed.join(", ")}`))
+      .catch((err) => console.error(`[prism] startup tidy failed${tag}: ${(err as Error).message}`))
+      .then(() => startIndexWatcher(kb, { watch: process.env.INDEX_WATCH !== "false", pollIntervalMs }))
+      .catch((err) => console.error(`[prism] search index watcher failed to start${tag}: ${(err as Error).message}`))
+      .then(() => getSeedMemory(kb))
+      .catch((err) => console.error(`[prism] seed warm-up failed${tag}: ${(err as Error).message}`));
+  }
+}
